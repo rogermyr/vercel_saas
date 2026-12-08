@@ -252,9 +252,11 @@ def carga_reduzida_staging():
     if request.is_json:
         params.update(request.get_json(silent=True) or {})
     reiniciar = str(params.pop('reiniciar', '')).lower() in ('1', 'true', 'sim')
+    concluir_com_itens = str(params.pop('concluir_com_itens', '')).lower() in ('1', 'true', 'sim')
     try:
         config = StagingLoadConfig.from_env_and_params(params)
-        resultado = StagingLoader(db_url, config).run_chunk(reiniciar=reiniciar)
+        resultado = StagingLoader(db_url, config).run_chunk(
+            reiniciar=reiniciar, concluir_com_itens=concluir_com_itens)
         return jsonify(resultado), 200
     except Exception as e:
         logger.error(f"❌ Erro na carga reduzida: {e}")

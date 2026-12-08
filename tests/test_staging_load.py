@@ -18,6 +18,7 @@ from api.staging_load import (  # noqa: E402
     StagingLoadConfig,
     StagingLoader,
     advance_page_state,
+    can_conclude_with_items,
     excess_to_prune,
     parse_modalidades,
     pncp_read_timeout,
@@ -144,3 +145,15 @@ def test_pncp_get_sem_retry_quando_orcamento_acabou():
         pass
     assert len(chamadas) == 1
     assert chamadas[0][1] <= 4
+
+
+def test_concluir_com_itens_exige_itens_coletados():
+    # Com itens coletados, dá para concluir a partir de qualquer fase.
+    assert can_conclude_with_items("itens", 198)
+    assert can_conclude_with_items("coleta", 1)
+    assert can_conclude_with_items("silver", 10)
+    # Sem nenhum item coletado, não descarta nada (não esvazia o staging).
+    assert not can_conclude_with_items("itens", 0)
+    assert not can_conclude_with_items("coleta", 0)
+    # Já concluído: nada a fazer.
+    assert not can_conclude_with_items("concluido", 198)
