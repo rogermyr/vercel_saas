@@ -46,3 +46,10 @@ curl -X POST "https://<deployment-staging>/api/staging/carga-reduzida?reiniciar=
 
 Resposta traz `fase_executada`, `proxima_fase`, `concluido`, contagens e
 limites. Fases: `coleta` → `itens` → `silver` → `concluido`.
+
+As chamadas ao PNCP usam timeout de leitura de até 30s, limitado pelo
+tempo restante do orçamento do chunk, com um retry curto para
+timeout/erro transitório quando ainda cabe no orçamento. Se o PNCP
+continuar lento/indisponível, a resposta vem com
+`status: "transient_error"` e `retryable: true` (sem avançar o
+checkpoint além do já gravado): basta repetir a chamada.
