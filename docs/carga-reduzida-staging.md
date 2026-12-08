@@ -1,0 +1,48 @@
+# Carga reduzida de staging (Vercel + Neon free)
+
+O pipeline completo continua na Hetzner. No Vercel, o staging usa carga
+reduzida e manual: cada invocação processa um chunk, salva checkpoint e
+retorna progresso. Repita a chamada até `concluido: true`.
+
+## Limites padrão (tetos rígidos entre parênteses)
+
+- Modalidades: 6 (pregão eletrônico) e 8 (dispensa) — máx. 4 modalidades
+- Janela: 2 dias — máx. 7
+- Coleta: 2 páginas/invocação (100 licitações) — máx. 5 páginas
+- Itens: 10 licitações/invocação, 50 itens/licitação — máx. 25 e 100
+- Retenção: 1.000 licitações e 5.000 itens no silver — máx. 5.000/20.000
+- Orçamento de tempo: 40s/invocação — máx. 50s
+- Bronze processado é expurgado; silver excedente é podado (mais antigos
+  primeiro, preservando itens acompanhados/analisados)
+
+Estimativa de armazenamento nos padrões: poucos MB (silver enxuto +
+bronze transitório de no máximo um chunk), bem abaixo do Neon free.
+
+## Variáveis de ambiente (só Preview/staging do projeto Vercel)
+
+- `DATABASE_URL` — Neon `licita-staging`, URL pooled (`-pooler`)
+- `CRON_SECRET` — segredo próprio do staging
+- `LICITARADAR_STAGING_LOAD=1` — NullPool + notificações desligadas
+- Opcionais: `STAGING_LOAD_MODALIDADES`, `STAGING_LOAD_JANELA_DIAS`,
+  `STAGING_LOAD_PAGINAS_POR_INVOCACAO`, `STAGING_LOAD_LICITACOES_ITENS`,
+  `STAGING_LOAD_ITENS_POR_LICITACAO`, `STAGING_LOAD_MAX_LICITACOES`,
+  `STAGING_LOAD_MAX_ITENS`, `STAGING_LOAD_ORCAMENTO_SEGUNDOS`
+- Não configurar `MAIL_*` no staging (e-mail desligado por padrão)
+
+## Antes da primeira carga
+
+Rodar `sql/licita-staging-carga-reduzida.sql` no SQL Editor do Neon
+(banco `licita-staging`). Idempotente.
+
+## Disparo manual
+
+```bash
+curl -X POST "https://<deployment-staging>/api/staging/carga-reduzida" \
+  -H "Authorization: Bearer $CRON_SECRET"
+# nova janela do zero:
+curl -X POST "https://<deployment-staging>/api/staging/carga-reduzida?reiniciar=1" \
+  -H "Authorization: Bearer $CRON_SECRET"
+```
+
+Resposta traz `fase_executada`, `proxima_fase`, `concluido`, contagens e
+limites. Fases: `coleta` → `itens` → `silver` → `concluido`.

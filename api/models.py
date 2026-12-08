@@ -8,6 +8,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.sql import func
 import os
 from dotenv import load_dotenv
+from api.db import create_db_engine
 
 load_dotenv()
 
@@ -56,7 +57,7 @@ def init_db():
         db_url = db_url.replace("postgres://", "postgresql://", 1)
     
     # Otimizado para servidor dedicado (Hetzner)
-    engine = create_engine(db_url, pool_size=10, max_overflow=20)
+    engine = create_db_engine(db_url)
     
     # Cria a tabela se não existir
     Base.metadata.create_all(engine)

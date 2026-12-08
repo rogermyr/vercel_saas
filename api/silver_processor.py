@@ -6,6 +6,7 @@ from flask import jsonify
 from pathlib import Path
 from dotenv import load_dotenv
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from api.db import create_db_engine
 
 # --- CARREGAMENTO DE CONFIGURAÇÕES ---
 base_dir = Path(__file__).resolve().parent
@@ -36,14 +37,15 @@ def transformar_licitacao(session, bronze_id, payload):
         INSERT INTO silver_licitacoes (
             identificador_pncp, objeto_compra, ano_compra, data_publicacao,
             data_encerramento, municipio_nome, uf_sigla, orgao_razao_social, orgao_cnpj,
-            valor_total_estimado, valor_total_homologado, situacao_nome, modalidade_nome
+            valor_total_estimado, valor_total_homologado, situacao_nome, modalidade_nome, link_sistema_origem
         ) VALUES (
-            :id, :objeto, :ano, :data_p, :data_e, :muni, :uf, :razao, :cnpj, :v_est, :v_hom, :situ, :mod
+            :id, :objeto, :ano, :data_p, :data_e, :muni, :uf, :razao, :cnpj, :v_est, :v_hom, :situ, :mod, :link
         ) ON CONFLICT (identificador_pncp) DO UPDATE SET
             data_encerramento = EXCLUDED.data_encerramento,
             valor_total_homologado = EXCLUDED.valor_total_homologado,
             situacao_nome = EXCLUDED.situacao_nome,
-            objeto_compra = EXCLUDED.objeto_compra;
+            objeto_compra = EXCLUDED.objeto_compra,
+            link_sistema_origem = EXCLUDED.link_sistema_origem;
     """)
     
     session.execute(stmt, {
@@ -59,7 +61,8 @@ def transformar_licitacao(session, bronze_id, payload):
         "v_est": payload.get('valorTotalEstimado') or 0,
         "v_hom": payload.get('valorTotalHomologado'),
         "situ": payload.get('situacaoCompraNome'),
-        "mod": payload.get('modalidadeNome')
+        "mod": payload.get('modalidadeNome'),
+        "link": payload.get('linkSistemaOrigem')
     })
     
     # Marca a linha bronze como processada
@@ -122,10 +125,7 @@ def transformar_item(session, bronze_item_id, identificador_licit, payload):
 
 class SilverProcessor:
     def __init__(self, db_string):
-        # Otimizado para servidor dedicado (Hetzner)
-        pool_size = 10
-        max_overflow = 20
-        self.engine = create_engine(db_string, pool_size=pool_size, max_overflow=max_overflow)
+        self.engine = create_db_engine(db_string)
         self.Session = sessionmaker(bind=self.engine)
 
     def processar_batch_licitacoes(self, batch_data):
@@ -160,7 +160,8 @@ class SilverProcessor:
                     "v_est": payload.get('valorTotalEstimado') or 0,
                     "v_hom": payload.get('valorTotalHomologado'),
                     "situ": payload.get('situacaoCompraNome'),
-                    "mod": payload.get('modalidadeNome')
+                    "mod": payload.get('modalidadeNome'),
+                    "link": payload.get('linkSistemaOrigem')
                 })
 
             # Bulk insert licitações
@@ -169,14 +170,15 @@ class SilverProcessor:
                     INSERT INTO silver_licitacoes (
                         identificador_pncp, objeto_compra, ano_compra, data_publicacao,
                         data_encerramento, municipio_nome, uf_sigla, orgao_razao_social, orgao_cnpj,
-                        valor_total_estimado, valor_total_homologado, situacao_nome, modalidade_nome
+                        valor_total_estimado, valor_total_homologado, situacao_nome, modalidade_nome, link_sistema_origem
                     ) VALUES (
-                        :id, :objeto, :ano, :data_p, :data_e, :muni, :uf, :razao, :cnpj, :v_est, :v_hom, :situ, :mod
+                        :id, :objeto, :ano, :data_p, :data_e, :muni, :uf, :razao, :cnpj, :v_est, :v_hom, :situ, :mod, :link
                     ) ON CONFLICT (identificador_pncp) DO UPDATE SET
                         data_encerramento = EXCLUDED.data_encerramento,
                         valor_total_homologado = EXCLUDED.valor_total_homologado,
                         situacao_nome = EXCLUDED.situacao_nome,
-                        objeto_compra = EXCLUDED.objeto_compra;
+                        objeto_compra = EXCLUDED.objeto_compra,
+                        link_sistema_origem = EXCLUDED.link_sistema_origem;
                 """)
                 session.execute(stmt_licit, licitacoes_data)
 
@@ -469,7 +471,11 @@ def run_silver_processor(db_url=None):
         db_url = DB_CONNECTION_STRING
 
     processor = SilverProcessor(db_url)
-    processor.processar_tudo()
+    try:
+        processor.processar_tudo()
+        return {"status": "success", "message": "Silver processor executado com sucesso"}
+    finally:
+        processor.engine.dispose()
 
 # def run_silver_itens_only(db_url=None):
 #     """Processa apenas os itens Silver (assume licitações já processadas)."""
@@ -479,9 +485,9 @@ def run_silver_processor(db_url=None):
 #     processor = SilverProcessor(db_url)
 #     processor.processar_apenas_itens()
 
-def handle_silver_processor():
+def handle_silver_processor_chunk():
     """
-    Handler para Vercel serverless/cron jobs.
+    Processamento silver em lotes (retorna dict).
     Processa lotes menores para evitar timeout (Vercel tem limite de 60s no Hobby).
     """
     try:
