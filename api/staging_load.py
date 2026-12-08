@@ -46,6 +46,23 @@ PNCP_MAX_ATTEMPTS = 2
 PNCP_RETRY_BACKOFF = 1
 PNCP_TRANSIENT_STATUS = {429, 502, 503, 504}
 
+# Fase silver: lote pequeno por invocação e commit por sub-lote. A
+# function tem maxDuration de 60s e cada registro custa duas queries;
+# 200 licitações + 1.000 itens com commit só no fim estourava o teto
+# (504) e revertia tudo. Com sub-lotes, o progresso parcial persiste
+# mesmo se a invocação for interrompida, e o deadline é checado dentro
+# dos loops para retornar antes do timeout.
+SILVER_LICITACOES_POR_INVOCACAO = 50
+SILVER_ITENS_POR_INVOCACAO = 200
+SILVER_SUBLOTE_LICITACOES = 10
+SILVER_SUBLOTE_ITENS = 50
+SILVER_TIME_RESERVE = 5
+
+
+def silver_pode_continuar(time_left, reserve=SILVER_TIME_RESERVE):
+    """True se ainda cabe processar mais um sub-lote silver."""
+    return float(time_left) > reserve
+
 
 class PncpTransientError(RuntimeError):
     """Falha transitória do PNCP: repetir a chamada retoma o chunk.
@@ -550,24 +567,33 @@ class StagingLoader:
         licitacoes = itens = 0
         pendentes = session.execute(text(
             "SELECT id, payload FROM bronze_pncp_licitacoes "
-            "WHERE status_processamento = 'PENDING' ORDER BY id LIMIT 200"
-        )).fetchall()
+            "WHERE status_processamento = 'PENDING' ORDER BY id LIMIT :limit"
+        ), {"limit": SILVER_LICITACOES_POR_INVOCACAO}).fetchall()
         for bronze_id, payload in pendentes:
+            if not silver_pode_continuar(self._time_left()):
+                break
             transformar_licitacao(session, bronze_id, payload)
             licitacoes += 1
+            if licitacoes % SILVER_SUBLOTE_LICITACOES == 0:
+                session.commit()
         session.commit()
 
-        pendentes_itens = session.execute(text("""
-            SELECT b.id, b.licitacao_identificador, b.payload FROM bronze_pncp_itens b
-            WHERE b.status_processamento = 'PENDING'
-              AND EXISTS (SELECT 1 FROM silver_licitacoes s
-                          WHERE s.identificador_pncp = b.licitacao_identificador)
-            ORDER BY b.id LIMIT 1000
-        """)).fetchall()
-        for bronze_id, identificador, payload in pendentes_itens:
-            transformar_item(session, bronze_id, identificador, payload)
-            itens += 1
-        session.commit()
+        if silver_pode_continuar(self._time_left()):
+            pendentes_itens = session.execute(text("""
+                SELECT b.id, b.licitacao_identificador, b.payload FROM bronze_pncp_itens b
+                WHERE b.status_processamento = 'PENDING'
+                  AND EXISTS (SELECT 1 FROM silver_licitacoes s
+                              WHERE s.identificador_pncp = b.licitacao_identificador)
+                ORDER BY b.id LIMIT :limit
+            """), {"limit": SILVER_ITENS_POR_INVOCACAO}).fetchall()
+            for bronze_id, identificador, payload in pendentes_itens:
+                if not silver_pode_continuar(self._time_left()):
+                    break
+                transformar_item(session, bronze_id, identificador, payload)
+                itens += 1
+                if itens % SILVER_SUBLOTE_ITENS == 0:
+                    session.commit()
+            session.commit()
 
         expurgo = self._expurgar(session)
         counts = self._counts(session)

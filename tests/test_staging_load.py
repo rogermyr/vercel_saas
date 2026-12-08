@@ -21,7 +21,12 @@ from api.staging_load import (  # noqa: E402
     can_conclude_with_items,
     excess_to_prune,
     parse_modalidades,
+    SILVER_ITENS_POR_INVOCACAO,
+    SILVER_LICITACOES_POR_INVOCACAO,
+    SILVER_SUBLOTE_ITENS,
+    SILVER_SUBLOTE_LICITACOES,
     pncp_read_timeout,
+    silver_pode_continuar,
 )
 
 
@@ -157,3 +162,17 @@ def test_concluir_com_itens_exige_itens_coletados():
     assert not can_conclude_with_items("coleta", 0)
     # Já concluído: nada a fazer.
     assert not can_conclude_with_items("concluido", 198)
+
+
+def test_silver_lote_pequeno_e_deadline():
+    # Lote por invocação bem menor que o antigo (200/1.000), com
+    # sub-lotes para commit parcial dentro do maxDuration de 60s.
+    assert SILVER_LICITACOES_POR_INVOCACAO <= 50
+    assert SILVER_ITENS_POR_INVOCACAO <= 200
+    assert SILVER_SUBLOTE_LICITACOES < SILVER_LICITACOES_POR_INVOCACAO
+    assert SILVER_SUBLOTE_ITENS < SILVER_ITENS_POR_INVOCACAO
+    # Deadline: só continua com folga acima da reserva.
+    assert silver_pode_continuar(30)
+    assert not silver_pode_continuar(5)
+    assert not silver_pode_continuar(0)
+    assert not silver_pode_continuar(-10)
