@@ -8,12 +8,19 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+import time  # noqa: E402
+
+import requests  # noqa: E402
+
 from api.staging_load import (  # noqa: E402
     HARD_CAPS,
+    PncpTransientError,
     StagingLoadConfig,
+    StagingLoader,
     advance_page_state,
     excess_to_prune,
     parse_modalidades,
+    pncp_read_timeout,
 )
 
 
@@ -69,3 +76,71 @@ def test_excesso_para_poda():
     assert excess_to_prune(1200, 1000) == 200
     assert excess_to_prune(1000, 1000) == 0
     assert excess_to_prune(10, 1000) == 0
+
+
+def test_timeout_pncp_respeita_orcamento_do_chunk():
+    # Orçamento padrão de 40s recém-iniciado: teto de leitura de 30s.
+    assert pncp_read_timeout(40) == 30
+    # Chunk já consumido: só o que resta, menos a reserva de gravação.
+    assert pncp_read_timeout(20) == 17
+    assert pncp_read_timeout(3) == 0
+    assert pncp_read_timeout(0) == 0
+
+
+class _Resp:
+    def __init__(self, status_code):
+        self.status_code = status_code
+
+
+def _loader(http_get, orcamento=40):
+    loader = StagingLoader.__new__(StagingLoader)
+    loader.config = StagingLoadConfig(orcamento_segundos=orcamento)
+    loader.http_get = http_get
+    loader.sleep = lambda _s: None
+    loader.deadline = time.monotonic() + orcamento
+    loader._chunk_progress = {}
+    return loader
+
+
+def test_pncp_get_usa_timeout_longo_e_retry_transitorio():
+    chamadas = []
+
+    def http_get(url, params=None, headers=None, timeout=None):
+        chamadas.append(timeout)
+        if len(chamadas) == 1:
+            raise requests.ConnectTimeout("lento")
+        return _Resp(200)
+
+    resp = _loader(http_get)._pncp_get("https://pncp.gov.br/x", {}, "teste")
+    assert resp.status_code == 200
+    assert len(chamadas) == 2
+    # (connect, read): leitura de até 30s, não mais o teto antigo de 15s.
+    assert chamadas[0][1] > 15
+    assert chamadas[0][1] <= 30
+
+
+def test_pncp_get_status_transitorio_vira_erro_retryable():
+    loader = _loader(lambda *a, **k: _Resp(503))
+    try:
+        loader._pncp_get("https://pncp.gov.br/x", {}, "teste")
+        raise AssertionError("deveria ter levantado PncpTransientError")
+    except PncpTransientError as exc:
+        assert "repita a chamada" in str(exc)
+
+
+def test_pncp_get_sem_retry_quando_orcamento_acabou():
+    chamadas = []
+
+    def http_get(url, params=None, headers=None, timeout=None):
+        chamadas.append(timeout)
+        raise requests.ReadTimeout("lento")
+
+    # Restam ~7s: uma tentativa curta e nada de retry estourando o chunk.
+    loader = _loader(http_get, orcamento=7)
+    try:
+        loader._pncp_get("https://pncp.gov.br/x", {}, "teste")
+        raise AssertionError("deveria ter levantado PncpTransientError")
+    except PncpTransientError:
+        pass
+    assert len(chamadas) == 1
+    assert chamadas[0][1] <= 4

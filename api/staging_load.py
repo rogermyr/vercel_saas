@@ -32,6 +32,29 @@ logger = logging.getLogger(__name__)
 PNCP_ATUALIZACAO_URL = "https://pncp.gov.br/api/consulta/v1/contratacoes/atualizacao"
 PNCP_ITENS_URL = "https://pncp.gov.br/api/pncp/v1/orgaos/{cnpj}/compras/{ano}/{seq}/itens"
 
+# O PNCP pode levar bem mais de 15s para responder a partir da function;
+# o timeout de leitura sobe para até 30s, sempre limitado pelo tempo que
+# resta do orçamento do chunk (com reserva para gravar e responder).
+PNCP_READ_TIMEOUT_CAP = 30
+PNCP_CONNECT_TIMEOUT = 5
+PNCP_TIME_RESERVE = 3
+PNCP_MAX_ATTEMPTS = 2
+PNCP_RETRY_BACKOFF = 1
+PNCP_TRANSIENT_STATUS = {429, 502, 503, 504}
+
+
+class PncpTransientError(RuntimeError):
+    """Falha transitória do PNCP: repetir a chamada retoma o chunk.
+
+    O checkpoint só avança depois de uma página/licitação gravada, então
+    repetir a invocação não duplica escrita (upserts idempotentes).
+    """
+
+
+def pncp_read_timeout(time_left, cap=PNCP_READ_TIMEOUT_CAP, reserve=PNCP_TIME_RESERVE):
+    """Timeout de leitura que cabe no orçamento restante do chunk."""
+    return max(0.0, min(float(cap), float(time_left) - reserve))
+
 # Tetos rígidos: nem env nem parâmetro passam daqui (proteção do Neon free).
 HARD_CAPS = {
     "janela_dias": 7,
@@ -197,7 +220,7 @@ DDL = [
 
 
 class StagingLoader:
-    def __init__(self, db_url, config=None, session_factory=None, http_get=None):
+    def __init__(self, db_url, config=None, session_factory=None, http_get=None, sleep=None):
         self.config = config or StagingLoadConfig.from_env_and_params()
         self.engine = create_db_engine(db_url)
         if session_factory is None:
@@ -206,11 +229,54 @@ class StagingLoader:
             session_factory = sessionmaker(bind=self.engine)
         self.Session = session_factory
         self.http_get = http_get or requests.get
+        self.sleep = sleep or time.sleep
         self.deadline = None
+        self._chunk_progress = {}
 
     # ---------- infraestrutura ----------
     def _time_left(self):
         return self.deadline - time.monotonic()
+
+    def _pncp_get(self, url, params, contexto):
+        """GET no PNCP com timeout dimensionado pelo orçamento do chunk.
+
+        Retry curto (1x, com backoff) só para timeout/erro de conexão e
+        status transitório, e só se ainda couber no orçamento: se a
+        primeira tentativa consumiu quase tudo esperando o PNCP, a falha
+        vira PncpTransientError e a próxima invocação retoma o chunk.
+        """
+        last_error = None
+        for attempt in range(1, PNCP_MAX_ATTEMPTS + 1):
+            read_timeout = pncp_read_timeout(self._time_left())
+            if read_timeout < 3:
+                break
+            try:
+                resp = self.http_get(
+                    url, params=params,
+                    headers={"User-Agent": "LicitaRadar-Staging/1.0",
+                             "Accept": "application/json"},
+                    timeout=(min(PNCP_CONNECT_TIMEOUT, read_timeout), read_timeout),
+                )
+            except (requests.Timeout, requests.ConnectionError) as exc:
+                last_error = f"{type(exc).__name__} após até {read_timeout:.0f}s"
+                resp = None
+            if resp is not None and resp.status_code not in PNCP_TRANSIENT_STATUS:
+                return resp
+            if resp is not None:
+                last_error = f"status {resp.status_code}"
+            # Só repete se, depois do backoff, ainda sobra tempo útil.
+            if attempt < PNCP_MAX_ATTEMPTS and self._time_left() > PNCP_TIME_RESERVE + PNCP_RETRY_BACKOFF + 5:
+                logger.warning(
+                    "PNCP transitório em %s (%s); retry em %ss",
+                    contexto, last_error, PNCP_RETRY_BACKOFF,
+                )
+                self.sleep(PNCP_RETRY_BACKOFF)
+                continue
+            break
+        raise PncpTransientError(
+            f"PNCP indisponível/lento em {contexto} ({last_error or 'sem tempo no chunk'}); "
+            "repita a chamada para retomar"
+        )
 
     def _ensure_schema(self, session):
         for stmt in DDL:
@@ -296,17 +362,22 @@ class StagingLoader:
                 "pagina": state["pagina"],
                 "tamanhoPagina": cfg.tamanho_pagina,
             }
-            resp = self.http_get(
-                PNCP_ATUALIZACAO_URL, params=params,
-                headers={"User-Agent": "LicitaRadar-Staging/1.0", "Accept": "application/json"},
-                timeout=max(3, min(15, int(self._time_left()) - 2)),
+            resp = self._pncp_get(
+                PNCP_ATUALIZACAO_URL, params,
+                f"atualizacao modalidade {modalidade} pagina {state['pagina']}",
             )
             if resp.status_code == 204:
                 dados, total_paginas = [], state["pagina"]
             elif resp.status_code != 200:
                 raise RuntimeError(f"PNCP atualizacao status {resp.status_code} modalidade {modalidade}")
             else:
-                body = resp.json()
+                try:
+                    body = resp.json()
+                except ValueError as exc:
+                    raise PncpTransientError(
+                        f"PNCP atualizacao retornou corpo inválido (modalidade {modalidade}); "
+                        "repita a chamada para retomar"
+                    ) from exc
                 dados = body.get("data", []) or []
                 total_paginas = int(body.get("totalPaginas") or state["pagina"])
             state["total_paginas"] = total_paginas
@@ -335,6 +406,7 @@ class StagingLoader:
                 retidas += 1
             session.commit()
             paginas += 1
+            self._chunk_progress = {"processadas": processadas, "paginas": paginas}
 
             nxt = advance_page_state(cfg.modalidades, idx, state["pagina"], total_paginas)
             if nxt is None or retidas >= cfg.max_licitacoes_retidas:
@@ -375,17 +447,22 @@ class StagingLoader:
             coletados = []
             pagina = 1
             while len(coletados) < cfg.itens_por_licitacao and self._time_left() > 5:
-                resp = self.http_get(
+                resp = self._pncp_get(
                     PNCP_ITENS_URL.format(cnpj=cnpj, ano=ano, seq=seq),
-                    params={"pagina": pagina, "tamanhoPagina": 50},
-                    headers={"User-Agent": "LicitaRadar-Staging/1.0", "Accept": "application/json"},
-                    timeout=max(3, min(15, int(self._time_left()) - 2)),
+                    {"pagina": pagina, "tamanhoPagina": 50},
+                    f"itens de {identificador} pagina {pagina}",
                 )
                 if resp.status_code == 204:
                     break
                 if resp.status_code != 200:
                     raise RuntimeError(f"PNCP itens status {resp.status_code} para {identificador}")
-                body = resp.json()
+                try:
+                    body = resp.json()
+                except ValueError as exc:
+                    raise PncpTransientError(
+                        f"PNCP itens retornou corpo inválido para {identificador}; "
+                        "repita a chamada para retomar"
+                    ) from exc
                 lista = body if isinstance(body, list) else (body.get("data") or [])
                 if not lista:
                     break
@@ -410,6 +487,7 @@ class StagingLoader:
             session.commit()
             licitacoes += 1
             itens += len(coletados)
+            self._chunk_progress = {"licitacoes": licitacoes, "itens": itens}
 
         restantes = self._counts(session)["itens_pendentes_licitacoes"]
         if restantes == 0:
@@ -496,9 +574,19 @@ class StagingLoader:
         return removidos
 
     # ---------- entrada ----------
+    def _limites(self):
+        return {
+            "modalidades": self.config.modalidades,
+            "janela_dias": self.config.janela_dias,
+            "max_licitacoes_retidas": self.config.max_licitacoes_retidas,
+            "max_itens_retidos": self.config.max_itens_retidos,
+        }
+
     def run_chunk(self, reiniciar=False):
         self.deadline = time.monotonic() + self.config.orcamento_segundos
+        self._chunk_progress = {}
         session = self.Session()
+        state = fase = None
         try:
             self._ensure_schema(session)
             state = self._get_state(session, reiniciar=reiniciar)
@@ -518,13 +606,29 @@ class StagingLoader:
                 "concluido": concluido,
                 "resultado": resultado,
                 "contagens": counts,
-                "limites": {
-                    "modalidades": self.config.modalidades,
-                    "janela_dias": self.config.janela_dias,
-                    "max_licitacoes_retidas": self.config.max_licitacoes_retidas,
-                    "max_itens_retidos": self.config.max_itens_retidos,
-                },
+                "limites": self._limites(),
                 "proxima_chamada": None if concluido else "POST /api/staging/carga-reduzida",
+            }
+        except PncpTransientError as exc:
+            # Falha transitória do PNCP não é erro do chunk: o checkpoint
+            # não avançou além do já gravado e repetir a chamada retoma.
+            # Mesmo contrato de sucesso (repetir até concluido: true),
+            # com status/retryable explícitos em vez de HTTP 500 genérico.
+            session.rollback()
+            logger.warning("Carga reduzida: %s", exc)
+            return {
+                "status": "transient_error",
+                "retryable": True,
+                "fase_executada": fase,
+                "proxima_fase": state["fase"] if state else fase,
+                "concluido": False,
+                "resultado": {
+                    **self._chunk_progress,
+                    "erro_transitorio": str(exc),
+                },
+                "contagens": self._counts(session),
+                "limites": self._limites(),
+                "proxima_chamada": "POST /api/staging/carga-reduzida",
             }
         finally:
             session.close()
