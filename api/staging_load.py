@@ -11,6 +11,10 @@ Diferenças para o pipeline completo da Hetzner:
 - orçamento de tempo por invocação para retornar antes do timeout da
   function, mesmo se uma modalidade/página demorar.
 
+Com ``concluir_com_itens`` a carga pode ser encerrada só com as
+licitações cujos itens já foram coletados: as pendentes de itens são
+descartadas do bronze e o silver processa apenas as que têm itens.
+
 Nada aqui roda sem disparo manual autenticado (ver app.py). O pipeline
 completo (crawler/item_collector/silver_processor) não muda de
 comportamento fora deste modo.
@@ -174,6 +178,16 @@ def excess_to_prune(current, cap):
     return max(0, int(current) - int(cap))
 
 
+def can_conclude_with_items(fase, licitacoes_com_itens):
+    """Concluir só com os itens já coletados exige algo para concluir.
+
+    Sem nenhuma licitação com itens no bronze, descartar as pendentes
+    esvaziaria o staging; nesse caso a chamada não descarta nada e a
+    carga segue o fluxo normal (coleta/itens).
+    """
+    return fase in ("coleta", "itens", "silver") and int(licitacoes_com_itens) > 0
+
+
 DDL = [
     """
     CREATE TABLE IF NOT EXISTS bronze_pncp_licitacoes (
@@ -331,10 +345,14 @@ class StagingLoader:
               (SELECT COUNT(*) FROM silver_itens),
               (SELECT COUNT(*) FROM bronze_pncp_licitacoes WHERE status_itens = 'PENDING'),
               (SELECT COUNT(*) FROM bronze_pncp_licitacoes WHERE status_processamento = 'PENDING'),
-              (SELECT COUNT(*) FROM bronze_pncp_itens WHERE status_processamento = 'PENDING')
+              (SELECT COUNT(*) FROM bronze_pncp_itens WHERE status_processamento = 'PENDING'),
+              (SELECT COUNT(*) FROM bronze_pncp_licitacoes b
+                WHERE EXISTS (SELECT 1 FROM bronze_pncp_itens i
+                              WHERE i.licitacao_identificador = b.identificador_pncp))
         """)).fetchone()
         keys = ["bronze_licitacoes", "bronze_itens", "silver_licitacoes", "silver_itens",
-                "itens_pendentes_licitacoes", "silver_licitacoes_pendentes", "silver_itens_pendentes"]
+                "itens_pendentes_licitacoes", "silver_licitacoes_pendentes", "silver_itens_pendentes",
+                "licitacoes_com_itens_coletados"]
         return dict(zip(keys, [int(v) for v in row]))
 
     # ---------- fase coleta ----------
@@ -495,6 +513,36 @@ class StagingLoader:
             self._save_state(session, state)
         return {"licitacoes": licitacoes, "itens": itens, "restantes": restantes}
 
+    # ---------- concluir só com itens já coletados ----------
+    def _descartar_sem_itens(self, session):
+        """Descarta do bronze o que não tem itens coletados.
+
+        Usado pelo modo ``concluir_com_itens``: as licitações ainda
+        pendentes de itens (e as coletadas sem nenhum item) saem do
+        staging em vez de ocuparem o Neon free esperando o PNCP. Só o
+        bronze é removido — silver, acompanhamentos e análises já
+        existentes não são tocados.
+        """
+        removidos = {}
+        removidos["bronze_itens"] = session.execute(text("""
+            DELETE FROM bronze_pncp_itens
+            WHERE licitacao_identificador IN (
+                SELECT identificador_pncp FROM bronze_pncp_licitacoes
+                WHERE status_itens = 'PENDING'
+            )
+        """)).rowcount
+        removidos["licitacoes_pendentes_itens"] = session.execute(text(
+            "DELETE FROM bronze_pncp_licitacoes WHERE status_itens = 'PENDING'"
+        )).rowcount
+        removidos["licitacoes_sem_itens"] = session.execute(text("""
+            DELETE FROM bronze_pncp_licitacoes b
+            WHERE b.status_processamento = 'PENDING'
+              AND NOT EXISTS (SELECT 1 FROM bronze_pncp_itens i
+                              WHERE i.licitacao_identificador = b.identificador_pncp)
+        """)).rowcount
+        session.commit()
+        return removidos
+
     # ---------- fase silver + expurgo ----------
     def _chunk_silver(self, session, state):
         from api.silver_processor import transformar_item, transformar_licitacao
@@ -582,7 +630,7 @@ class StagingLoader:
             "max_itens_retidos": self.config.max_itens_retidos,
         }
 
-    def run_chunk(self, reiniciar=False):
+    def run_chunk(self, reiniciar=False, concluir_com_itens=False):
         self.deadline = time.monotonic() + self.config.orcamento_segundos
         self._chunk_progress = {}
         session = self.Session()
@@ -591,7 +639,31 @@ class StagingLoader:
             self._ensure_schema(session)
             state = self._get_state(session, reiniciar=reiniciar)
             fase = state["fase"]
-            if fase == "coleta":
+            if concluir_com_itens and fase != "concluido":
+                # Concluir com o que já tem itens: descarta as pendentes
+                # de itens do bronze e segue direto para o silver. As
+                # chamadas seguintes (sem o parâmetro) continuam na fase
+                # silver até drenar, porque não sobra pendente de itens.
+                counts = self._counts(session)
+                if not can_conclude_with_items(
+                        fase, counts["licitacoes_com_itens_coletados"]):
+                    return {
+                        "status": "success",
+                        "fase_executada": fase,
+                        "proxima_fase": fase,
+                        "concluido": False,
+                        "resultado": {"motivo": "sem_itens_coletados_para_concluir"},
+                        "contagens": counts,
+                        "limites": self._limites(),
+                        "proxima_chamada": "POST /api/staging/carga-reduzida",
+                    }
+                descarte = self._descartar_sem_itens(session)
+                state["fase"] = "silver"
+                self._save_state(session, state)
+                resultado = self._chunk_silver(session, state)
+                resultado = {"descarte_sem_itens": descarte, **resultado}
+                fase = "concluir_com_itens"
+            elif fase == "coleta":
                 resultado = self._chunk_coleta(session, state)
             elif fase == "itens":
                 resultado = self._chunk_itens(session, state)

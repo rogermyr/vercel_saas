@@ -53,3 +53,24 @@ timeout/erro transitório quando ainda cabe no orçamento. Se o PNCP
 continuar lento/indisponível, a resposta vem com
 `status: "transient_error"` e `retryable: true` (sem avançar o
 checkpoint além do já gravado): basta repetir a chamada.
+
+## Concluir só com os itens já coletados
+
+Se o PNCP estiver lento na fase de itens, dá para encerrar a carga com
+as licitações cujos itens já foram coletados:
+
+```bash
+curl -X POST "https://<deployment-staging>/api/staging/carga-reduzida?concluir_com_itens=1" \
+  -H "Authorization: Bearer $CRON_SECRET"
+# depois, repetir a chamada normal até concluido: true
+curl -X POST "https://<deployment-staging>/api/staging/carga-reduzida" \
+  -H "Authorization: Bearer $CRON_SECRET"
+```
+
+A chamada com `concluir_com_itens=1` descarta do bronze as licitações
+ainda pendentes de itens (e as coletadas sem nenhum item), vai direto
+para a fase silver e processa só as que têm itens; o bronze processado
+é expurgado como de costume e o checkpoint termina em `concluido`.
+Silver, acompanhamentos e análises já existentes não são tocados. Se
+nenhuma licitação tiver itens coletados, nada é descartado e a resposta
+traz `motivo: "sem_itens_coletados_para_concluir"`.
