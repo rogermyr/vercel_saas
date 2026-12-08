@@ -1,3 +1,4 @@
+import hmac
 import os
 import logging
 from flask import Flask, jsonify, request, abort, render_template
@@ -7,6 +8,7 @@ from api.crawler import run_process as run_crawler
 from api.item_collector import handle_item_collector as run_items
 from api.silver_processor import handle_silver_processor
 from api.notification_service import NotificationService
+from api.staging_load import StagingLoadConfig, StagingLoader
 
 # Configura o logging
 
@@ -25,6 +27,23 @@ app.config['MAIL_PASSWORD'] = os.getenv('MAIL_PASSWORD')
 app.config['MAIL_DEFAULT_SENDER'] = os.getenv('MAIL_DEFAULT_SENDER', os.getenv('MAIL_USERNAME'))
 
 mail = Mail(app)
+
+
+def _cron_authorized():
+    """Fail-closed: sem CRON_SECRET configurado, nenhuma rota de cron roda."""
+    expected = os.getenv('CRON_SECRET', '')
+    auth_header = request.headers.get('Authorization', '')
+    if not expected or not auth_header.startswith('Bearer '):
+        return False
+    return hmac.compare_digest(auth_header[7:], expected)
+
+
+def _notifications_enabled():
+    explicit = os.getenv('NOTIFICATIONS_ENABLED')
+    if explicit is not None:
+        return explicit.lower() == 'true'
+    # No modo de carga reduzida de staging, e-mail fica desligado por padrão.
+    return os.getenv('LICITARADAR_STAGING_LOAD') != '1'
 
 
 # Filtro customizado para formatação de moeda brasileira
@@ -56,13 +75,10 @@ def currency_br_filter(value):
 def health_check():
     return "PNCP Crawler Online", 200
 
-@app.route('/debug-vars')
-def debug_vars():
-    # Isso vai te mostrar se a Vercel carregou a variável
-    return f"Status da Secret: {'Configurada' if os.getenv('CRON_SECRET') else 'Vazia'}"
-
 @app.route('/api/cron/sync-tudo', methods=['GET', 'POST'])
 def sync_tudo():
+    if not _cron_authorized():
+        return jsonify({"status": "error", "message": "Unauthorized"}), 401
     logger.info("🔄 Iniciando Sincronização Geral")
     try:
         db_url = os.getenv("DATABASE_URL")
@@ -83,6 +99,8 @@ def sync_tudo():
 @app.route('/api/cron/process-silver', methods=['GET', 'POST'])
 def process_silver():
     """Endpoint para processar dados Bronze -> Silver via cron job."""
+    if not _cron_authorized():
+        return jsonify({"status": "error", "message": "Unauthorized"}), 401
     logger.info("🔄 Iniciando Processamento Silver")
     return handle_silver_processor()
 
@@ -95,13 +113,12 @@ def send_email_notifications():
     """
     logger.info("📧 Iniciando envio de notificações por e-mail")
     
-    # Verifica autenticação via CRON_SECRET
-    auth_header = request.headers.get('Authorization', '')
-    expected_secret = os.getenv('CRON_SECRET', '')
-    
-    if not auth_header.startswith('Bearer ') or auth_header[7:] != expected_secret:
+    if not _cron_authorized():
         logger.warning("⚠️ Tentativa de acesso não autorizado ao endpoint de notificações")
         return jsonify({"status": "error", "message": "Unauthorized"}), 401
+    if not _notifications_enabled():
+        return jsonify({"status": "disabled",
+                        "message": "Notificações desligadas neste ambiente"}), 200
     
     try:
         # Inicializa o serviço de notificações
@@ -217,6 +234,31 @@ def send_email_notifications():
             "status": "error",
             "message": str(e)
         }), 500
+
+
+@app.route('/api/staging/carga-reduzida', methods=['POST'])
+def carga_reduzida_staging():
+    """Um chunk da carga reduzida de staging por invocação (manual).
+
+    Repetir a chamada até ``concluido: true``. Parâmetros opcionais
+    (query ou JSON) são limitados por tetos rígidos em api/staging_load.py.
+    """
+    if not _cron_authorized():
+        return jsonify({"status": "error", "message": "Unauthorized"}), 401
+    db_url = os.getenv("DATABASE_URL")
+    if not db_url:
+        return jsonify({"status": "error", "message": "DATABASE_URL não configurada"}), 500
+    params = dict(request.args)
+    if request.is_json:
+        params.update(request.get_json(silent=True) or {})
+    reiniciar = str(params.pop('reiniciar', '')).lower() in ('1', 'true', 'sim')
+    try:
+        config = StagingLoadConfig.from_env_and_params(params)
+        resultado = StagingLoader(db_url, config).run_chunk(reiniciar=reiniciar)
+        return jsonify(resultado), 200
+    except Exception as e:
+        logger.error(f"❌ Erro na carga reduzida: {e}")
+        return jsonify({"status": "error", "message": str(e)}), 500
 
 
 if __name__ == '__main__':

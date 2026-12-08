@@ -1,16 +1,1 @@
-{
-  "crons": [
-    {
-      "path": "/api/cron/sync-tudo",
-      "schedule": "0 3 * * *"
-    },
-    {
-      "path": "/api/cron/process-silver",
-      "schedule": "0 4 * * *"
-    },
-    {
-      "path": "/api/cron/send-email-notifications",
-      "schedule": "0 9 * * *"
-    }
-  ]
-}
+{"functions":{"app.py":{"maxDuration":60}}}

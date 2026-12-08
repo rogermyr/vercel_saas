@@ -12,6 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from flask import Flask, jsonify
 from pathlib import Path
 from dotenv import load_dotenv
+from api.db import create_db_engine
 
 # --- CARREGAMENTO DE CONFIGURAÇÕES ----
 base_dir = Path(__file__).resolve().parent
@@ -73,7 +74,7 @@ class ProgressoColeta(Base):
 class PNCPCrawler:
     def __init__(self, db_string):
         # Otimizado: pool maior para suportar mais workers
-        self.engine = create_engine(db_string, pool_size=10, max_overflow=20)
+        self.engine = create_db_engine(db_string)
         Base.metadata.create_all(self.engine)
         self.Session = sessionmaker(bind=self.engine)
         self.session = self.Session()

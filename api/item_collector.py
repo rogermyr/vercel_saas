@@ -9,6 +9,7 @@ from sqlalchemy.orm import declarative_base, sessionmaker
 from flask import Flask, jsonify
 from pathlib import Path
 from dotenv import load_dotenv
+from api.db import create_db_engine
 
 # --- CARREGAMENTO DE CONFIGURAÇÕES ---
 base_dir = Path(__file__).resolve().parent
@@ -123,7 +124,7 @@ def processar_licitacao_worker(db_engine, identificador_pncp, payload):
 def run_item_collection_process():
     """Executa coleta de itens sem retornar resposta Flask (para uso em scripts)."""
     # Otimizado para servidor dedicado (Hetzner)
-    engine = create_engine(DB_CONNECTION_STRING, pool_size=10, max_overflow=20)
+    engine = create_db_engine(DB_CONNECTION_STRING)
     Base.metadata.create_all(engine)
     
     Session = sessionmaker(bind=engine)
