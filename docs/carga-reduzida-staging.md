@@ -54,6 +54,12 @@ continuar lento/indisponível, a resposta vem com
 `status: "transient_error"` e `retryable: true` (sem avançar o
 checkpoint além do já gravado): basta repetir a chamada.
 
+A fase silver processa no máximo 50 licitações e 200 itens por
+invocação, com commit a cada sub-lote (10 licitações / 50 itens) e
+checagem do orçamento dentro dos loops: o progresso parcial persiste
+mesmo se a invocação for interrompida, sem depender de elevar o
+`maxDuration` da function.
+
 ## Concluir só com os itens já coletados
 
 Se o PNCP estiver lento na fase de itens, dá para encerrar a carga com
